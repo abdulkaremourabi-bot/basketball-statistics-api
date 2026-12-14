@@ -3,6 +3,7 @@
 namespace App\Http\Requests;
 
 use Illuminate\Foundation\Http\FormRequest;
+use Illuminate\Validation\Rule;
 
 class UpdatePlayerRequest extends FormRequest
 {
@@ -13,23 +14,25 @@ class UpdatePlayerRequest extends FormRequest
 
     public function rules(): array
     {
-        return [
-            'team_id' => 'sometimes|exists:teams,id',
-            'jersey_number' => 'sometimes|integer|min:0|max:99',
-            'first_name' => 'sometimes|string|max:100',
-            'last_name' => 'sometimes|string|max:100',
-            'position' => 'sometimes|string|in:G,F,C,GF,FC,PG,SG,SF,PF',
-            'photo' => 'nullable|string|max:255',
-        ];
-    }
+        $player = $this->route('player');
+        $playerId = is_object($player) ? $player->getKey() : $player;
+        $teamId = $this->input('team_id', is_object($player) ? $player->team_id : null);
 
-    public function messages(): array
-    {
         return [
-            'team_id.exists' => 'الفريق غير موجود',
-            'jersey_number.integer' => 'رقم القميص يجب أن يكون رقماً',
-            'jersey_number.max' => 'رقم القميص يجب ألا يتجاوز 99',
-            'position.in' => 'المركز غير صحيح',
+            'team_id' => ['sometimes', 'integer', 'exists:teams,id'],
+            'jersey_number' => [
+                'sometimes',
+                'integer',
+                'min:0',
+                'max:99',
+                Rule::unique('players', 'jersey_number')
+                    ->ignore($playerId)
+                    ->where(fn ($q) => $q->where('team_id', $teamId)),
+            ],
+            'first_name' => ['sometimes', 'string', 'max:100'],
+            'last_name' => ['sometimes', 'string', 'max:100'],
+            'position' => ['sometimes', 'string', Rule::in(['G', 'F', 'C', 'GF', 'FC', 'PG', 'SG', 'SF', 'PF'])],
+            'photo' => ['nullable', 'string', 'max:255'],
         ];
     }
 }

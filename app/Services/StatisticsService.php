@@ -3,9 +3,9 @@
 namespace App\Services;
 
 use App\Enums\ActionType;
+use App\Models\Lineup;
 use App\Models\MatchRecord;
 use App\Models\PlayerAction;
-use Illuminate\Support\Facades\DB;
 
 class StatisticsService
 {
@@ -46,10 +46,15 @@ class StatisticsService
     public function getAllPlayerStats(MatchRecord $match): array
     {
         $lineups = $match->lineups()->with('player')->get();
-        $stats = [];
+        $actions = PlayerAction::where('match_id', $match->id)
+            ->where('is_undo', false)
+            ->get()
+            ->groupBy('player_id');
 
+        $stats = [];
         foreach ($lineups as $lineup) {
-            $stats[] = $this->getPlayerStats($match, $lineup->player_id);
+            $playerActions = $actions->get($lineup->player_id, collect());
+            $stats[] = $this->buildPlayerStats($lineup, $playerActions);
         }
 
         return $stats;
@@ -57,15 +62,58 @@ class StatisticsService
 
     public function getPlayerStats(MatchRecord $match, int $playerId): array
     {
+        $lineup = Lineup::where('match_id', $match->id)
+            ->where('player_id', $playerId)
+            ->with('player')
+            ->first();
+
         $actions = PlayerAction::where('match_id', $match->id)
             ->where('player_id', $playerId)
             ->where('is_undo', false)
             ->get();
 
-        $player = \App\Models\Player::find($playerId);
-        $lineup = \App\Models\Lineup::where('match_id', $match->id)
-            ->where('player_id', $playerId)
-            ->first();
+        if (! $lineup) {
+            $player = \App\Models\Player::find($playerId);
+            $lineup = new Lineup([
+                'match_id' => $match->id,
+                'player_id' => $playerId,
+                'fouls' => 0,
+            ]);
+            $lineup->setRelation('player', $player);
+        }
+
+        return $this->buildPlayerStats($lineup, $actions);
+    }
+
+    public function getFlowData(MatchRecord $match): array
+    {
+        $periods = $match->periods()->orderBy('period_number')->get();
+        $flow = [];
+
+        foreach ($periods as $period) {
+            $points = PlayerAction::where('match_id', $match->id)
+                ->where('period_id', $period->id)
+                ->where('is_undo', false)
+                ->whereIn('action_type', [
+                    ActionType::Shot2PtMade->value,
+                    ActionType::Shot3PtMade->value,
+                    ActionType::FtMade->value,
+                ])
+                ->sum('points');
+
+            $flow[] = [
+                'period' => $period->type,
+                'points' => (int) $points,
+            ];
+        }
+
+        return $flow;
+    }
+
+    private function buildPlayerStats(Lineup $lineup, $actions): array
+    {
+        $player = $lineup->player;
+        $playerId = $lineup->player_id;
 
         $twoPtMade = $actions->where('action_type', ActionType::Shot2PtMade->value)->count();
         $twoPtMissed = $actions->where('action_type', ActionType::Shot2PtMissed->value)->count();
@@ -82,7 +130,7 @@ class StatisticsService
         $assists = $actions->where('action_type', ActionType::Assist->value)->count();
         $steals = $actions->where('action_type', ActionType::Steal->value)->count();
         $turnovers = $actions->where('action_type', ActionType::Turnover->value)->count();
-        $fouls = $lineup ? $lineup->fouls : 0;
+        $fouls = $lineup->fouls ?? 0;
 
         $fgMissed = $twoPtMissed + $threePtMissed;
         $efficiency = $points + $rebounds + $assists + $steals - $fgMissed - $ftMissed - $turnovers;
@@ -104,31 +152,6 @@ class StatisticsService
             'fouls' => $fouls,
             'efficiency' => $efficiency,
         ];
-    }
-
-    public function getFlowData(MatchRecord $match): array
-    {
-        $periods = $match->periods()->orderBy('period_number')->get();
-        $flow = [];
-
-        foreach ($periods as $period) {
-            $points = PlayerAction::where('match_id', $match->id)
-                ->where('period_id', $period->id)
-                ->where('is_undo', false)
-                ->whereIn('action_type', [
-                    ActionType::Shot2PtMade->value,
-                    ActionType::Shot3PtMade->value,
-                    ActionType::FtMade->value,
-                ])
-                ->sum('points');
-
-            $flow[] = [
-                'period' => $period->type,
-                'points' => $points,
-            ];
-        }
-
-        return $flow;
     }
 
     private function formatStat(int $made, int $attempted): array

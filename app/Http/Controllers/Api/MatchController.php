@@ -3,156 +3,153 @@
 namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
+use App\Http\Requests\MatchIndexRequest;
+use App\Http\Requests\StoreMatchRequest;
+use App\Http\Requests\UpdateOpponentScoreRequest;
 use App\Http\Resources\MatchResource;
 use App\Models\MatchRecord;
+use App\Models\Player;
+use App\Services\LineupService;
 use App\Services\MatchService;
-use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Validation\ValidationException;
+use InvalidArgumentException;
 
 class MatchController extends Controller
 {
     public function __construct(
         private MatchService $matchService,
+        private LineupService $lineupService,
     ) {}
 
-    public function index(Request $request)
+    public function index(MatchIndexRequest $request)
     {
-        try {
-            $query = MatchRecord::with('team', 'periods');
+        $validated = $request->validated();
+        $query = MatchRecord::with('team', 'periods');
 
-            if ($request->filled('status')) {
-                $query->where('status', $request->status);
-            }
-            if ($request->filled('date')) {
-                $query->whereDate('created_at', $request->date);
-            }
-            if ($request->filled('team_id')) {
-                $query->where('team_id', $request->team_id);
-            }
-
-            $matches = $query->orderBy('id', 'desc')
-                ->paginate($request->per_page ?? 20);
-
-            return MatchResource::collection($matches);
-        } catch (\Throwable $e) {
-            return response()->json(['error' => 'فشل تحميل المباريات'], 500);
+        if (! empty($validated['status'])) {
+            $query->where('status', $validated['status']);
         }
+        if (! empty($validated['date'])) {
+            $query->whereDate('created_at', $validated['date']);
+        }
+        if (! empty($validated['team_id'])) {
+            $query->where('team_id', $validated['team_id']);
+        }
+
+        $matches = $query->orderByDesc('id')->paginate($validated['per_page'] ?? 20);
+
+        return MatchResource::collection($matches);
     }
 
-    public function store(Request $request)
+    public function store(StoreMatchRequest $request)
     {
-        try {
-            $validated = $request->validate([
-                'type' => 'required|in:official,training',
-                'team_id' => 'required|exists:teams,id',
-                'opponent_name' => 'required|string|max:100',
-                'lineup' => 'required|array|size:5',
-                'lineup.*' => 'exists:players,id',
+        $validated = $request->validated();
+
+        $teamPlayerIds = Player::where('team_id', $validated['team_id'])
+            ->whereIn('id', $validated['lineup'])
+            ->pluck('id')
+            ->all();
+
+        if (count($teamPlayerIds) !== count($validated['lineup'])) {
+            throw ValidationException::withMessages([
+                'lineup' => ['All lineup players must belong to the selected team.'],
             ]);
-
-            $match = $this->matchService->createMatch($validated);
-            $match->load('team', 'periods');
-
-            $lineupService = app(\App\Services\LineupService::class);
-            $lineupService->createInitialLineup($match, $validated['lineup']);
-
-            $allPlayerIds = $match->team->players->pluck('id')->toArray();
-            $lineupService->addBenchPlayers($match, $allPlayerIds, $validated['lineup']);
-
-            return new MatchResource($match->load('team', 'periods', 'activePlayers'));
-        } catch (\Illuminate\Validation\ValidationException $e) {
-            throw $e;
-        } catch (\Throwable $e) {
-            return response()->json(['error' => 'فشل إنشاء المباراة'], 500);
         }
+
+        $match = DB::transaction(function () use ($validated) {
+            $match = $this->matchService->createMatch($validated);
+            $this->lineupService->createInitialLineup($match, $validated['lineup']);
+
+            $allPlayerIds = Player::where('team_id', $validated['team_id'])->pluck('id')->all();
+            $this->lineupService->addBenchPlayers($match, $allPlayerIds, $validated['lineup']);
+
+            return $match;
+        });
+
+        $match->load('team', 'periods', 'activePlayers.player');
+
+        return (new MatchResource($match))->response()->setStatusCode(201);
     }
 
     public function show(MatchRecord $match)
     {
-        try {
-            $match->load('team', 'periods', 'activePlayers.player');
-            return new MatchResource($match);
-        } catch (\Throwable $e) {
-            return response()->json(['error' => 'المباراة غير موجودة'], 404);
-        }
+        $match->load('team', 'periods', 'activePlayers.player');
+
+        return new MatchResource($match);
     }
 
     public function start(MatchRecord $match)
     {
         try {
             $this->matchService->startMatch($match);
-            return new MatchResource($match->fresh()->load('team', 'periods'));
-        } catch (\InvalidArgumentException $e) {
-            return response()->json(['error' => $e->getMessage()], 422);
-        } catch (\Throwable $e) {
-            return response()->json(['error' => 'فشل بدء المباراة'], 500);
+        } catch (InvalidArgumentException $e) {
+            return response()->json(['message' => $e->getMessage()], 422);
         }
+
+        return new MatchResource($match->fresh()->load('team', 'periods'));
     }
 
     public function togglePause(MatchRecord $match)
     {
         try {
             $paused = $this->matchService->togglePause($match);
-            return response()->json([
-                'is_paused' => $paused,
-                'match' => new MatchResource($match->fresh()->load('team', 'periods')),
-            ]);
-        } catch (\Throwable $e) {
-            return response()->json(['error' => 'فشل إيقاف/استئناف المباراة'], 500);
+        } catch (InvalidArgumentException $e) {
+            return response()->json(['message' => $e->getMessage()], 422);
         }
+
+        return response()->json([
+            'is_paused' => $paused,
+            'match' => new MatchResource($match->fresh()->load('team', 'periods')),
+        ]);
     }
 
-    public function updateOpponentScore(Request $request, MatchRecord $match)
+    public function updateOpponentScore(UpdateOpponentScoreRequest $request, MatchRecord $match)
     {
-        try {
-            $validated = $request->validate([
-                'score' => 'required|integer|min:0',
-            ]);
+        $validated = $request->validated();
+        $match->update(['opponent_score' => $validated['score']]);
 
-            $match->update(['opponent_score' => $validated['score']]);
-
-            return response()->json([
-                'opponent_score' => $match->fresh()->opponent_score,
-            ]);
-        } catch (\Illuminate\Validation\ValidationException $e) {
-            throw $e;
-        } catch (\Throwable $e) {
-            return response()->json(['error' => 'فشل تحديث نقاط الخصم'], 500);
-        }
+        return response()->json([
+            'opponent_score' => $match->fresh()->opponent_score,
+        ]);
     }
 
     public function endPeriod(MatchRecord $match)
     {
         try {
             $result = $this->matchService->endPeriod($match);
-            return response()->json($result);
-        } catch (\Throwable $e) {
-            return response()->json(['error' => 'فشل إنهاء الربع'], 500);
+        } catch (InvalidArgumentException $e) {
+            return response()->json(['message' => $e->getMessage()], 422);
         }
+
+        return response()->json($result);
     }
 
     public function addOvertime(MatchRecord $match)
     {
         try {
             $period = $this->matchService->addOvertime($match);
-            return response()->json([
-                'period' => $period,
-                'current_period' => $match->fresh()->current_period,
-            ]);
-        } catch (\Throwable $e) {
-            return response()->json(['error' => 'فشل إضافة شوط إضافي'], 500);
+        } catch (InvalidArgumentException $e) {
+            return response()->json(['message' => $e->getMessage()], 422);
         }
+
+        return response()->json([
+            'period' => $period,
+            'current_period' => $match->fresh()->current_period,
+        ]);
     }
 
     public function endMatch(MatchRecord $match)
     {
         try {
             $result = $this->matchService->endMatch($match);
-            return response()->json([
-                'match' => new MatchResource($result['match']->load('team', 'periods')),
-                'result' => $result['result'],
-            ]);
-        } catch (\Throwable $e) {
-            return response()->json(['error' => 'فشل إنهاء المباراة'], 500);
+        } catch (InvalidArgumentException $e) {
+            return response()->json(['message' => $e->getMessage()], 422);
         }
+
+        return response()->json([
+            'match' => new MatchResource($result['match']->load('team', 'periods')),
+            'result' => $result['result'],
+        ]);
     }
 }

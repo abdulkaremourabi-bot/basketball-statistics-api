@@ -6,7 +6,7 @@ use App\Enums\PeriodType;
 use App\Events\MatchUpdated;
 use App\Models\MatchPeriod;
 use App\Models\MatchRecord;
-use Carbon\Carbon;
+use InvalidArgumentException;
 
 class MatchService
 {
@@ -47,8 +47,12 @@ class MatchService
 
     public function startMatch(MatchRecord $match): void
     {
+        if ($match->status === 'completed') {
+            throw new InvalidArgumentException('Cannot start a completed match.');
+        }
+
         $firstPeriod = $match->periods()->orderBy('period_number')->first();
-        if ($firstPeriod && !$firstPeriod->started_at) {
+        if ($firstPeriod && ! $firstPeriod->started_at) {
             $firstPeriod->update(['started_at' => now()]);
         }
 
@@ -62,9 +66,16 @@ class MatchService
 
     public function togglePause(MatchRecord $match): bool
     {
-        $newPaused = !$match->is_paused;
+        if ($match->status !== 'in_progress') {
+            throw new InvalidArgumentException('Match is not in progress.');
+        }
+
+        $newPaused = ! $match->is_paused;
         $match->update(['is_paused' => $newPaused]);
-        MatchUpdated::dispatch($match->fresh());
+
+        $fresh = $match->fresh();
+        MatchUpdated::dispatch($fresh);
+
         return $newPaused;
     }
 
@@ -77,17 +88,19 @@ class MatchService
 
     public function endPeriod(MatchRecord $match): array
     {
+        if ($match->status !== 'in_progress') {
+            throw new InvalidArgumentException('Match is not in progress.');
+        }
+
         $currentPeriod = $this->getCurrentPeriod($match);
-        if ($currentPeriod) {
+        if ($currentPeriod && ! $currentPeriod->ended_at) {
             $currentPeriod->update(['ended_at' => now()]);
         }
 
-        $isLastRegulation = $match->current_period >= 4;
-        $overtimeCount = $match->periods()->where('type', PeriodType::OT->value)->count();
+        $isTied = $match->team_score === $match->opponent_score;
+        $isLastRegulationOrOvertime = $match->current_period >= 4;
 
-        if ($isLastRegulation) {
-            $isTied = $match->team_score === $match->opponent_score;
-
+        if ($isLastRegulationOrOvertime) {
             if ($isTied) {
                 $nextPeriodNumber = $match->current_period + 1;
                 $overtimePeriod = MatchPeriod::create([
@@ -95,9 +108,10 @@ class MatchService
                     'period_number' => $nextPeriodNumber,
                     'type' => PeriodType::OT->value,
                     'duration' => self::OVERTIME_DURATION,
+                    'started_at' => now(),
                 ]);
 
-                $match->update(['current_period' => $nextPeriodNumber]);
+                $match->update(['current_period' => $nextPeriodNumber, 'is_paused' => false]);
                 MatchUpdated::dispatch($match->fresh());
 
                 return [
@@ -106,8 +120,9 @@ class MatchService
                 ];
             }
 
-            $match->update(['status' => 'completed']);
+            $match->update(['status' => 'completed', 'is_paused' => false]);
             MatchUpdated::dispatch($match->fresh());
+
             return [
                 'match_ended' => true,
                 'result' => $match->team_score > $match->opponent_score ? 'win' : 'loss',
@@ -115,22 +130,39 @@ class MatchService
         }
 
         $nextPeriod = $match->current_period + 1;
-        $match->update(['current_period' => $nextPeriod]);
-        MatchUpdated::dispatch($match->fresh());
+        $match->update(['current_period' => $nextPeriod, 'is_paused' => false]);
 
         $nextPeriodModel = $match->periods()
             ->where('period_number', $nextPeriod)
             ->first();
 
+        if ($nextPeriodModel && ! $nextPeriodModel->started_at) {
+            $nextPeriodModel->update(['started_at' => now()]);
+        }
+
+        MatchUpdated::dispatch($match->fresh());
+
         return [
             'period_ended' => true,
-            'next_period' => $nextPeriodModel,
+            'next_period' => $nextPeriodModel?->fresh(),
         ];
     }
 
     public function addOvertime(MatchRecord $match): MatchPeriod
     {
-        $overtimeCount = $match->periods()->where('type', PeriodType::OT->value)->count();
+        if ($match->status !== 'in_progress') {
+            throw new InvalidArgumentException('Match is not in progress.');
+        }
+
+        if ($match->team_score !== $match->opponent_score) {
+            throw new InvalidArgumentException('Overtime can only be added when the score is tied.');
+        }
+
+        $currentPeriod = $this->getCurrentPeriod($match);
+        if ($currentPeriod && ! $currentPeriod->ended_at) {
+            $currentPeriod->update(['ended_at' => now()]);
+        }
+
         $nextPeriodNumber = $match->current_period + 1;
 
         $overtimePeriod = MatchPeriod::create([
@@ -138,9 +170,10 @@ class MatchService
             'period_number' => $nextPeriodNumber,
             'type' => PeriodType::OT->value,
             'duration' => self::OVERTIME_DURATION,
+            'started_at' => now(),
         ]);
 
-        $match->update(['current_period' => $nextPeriodNumber]);
+        $match->update(['current_period' => $nextPeriodNumber, 'is_paused' => false]);
         MatchUpdated::dispatch($match->fresh());
 
         return $overtimePeriod;
@@ -148,17 +181,23 @@ class MatchService
 
     public function endMatch(MatchRecord $match): array
     {
+        if ($match->status === 'completed') {
+            throw new InvalidArgumentException('Match is already completed.');
+        }
+
         $currentPeriod = $this->getCurrentPeriod($match);
-        if ($currentPeriod) {
+        if ($currentPeriod && ! $currentPeriod->ended_at) {
             $currentPeriod->update(['ended_at' => now()]);
         }
 
-        $match->update(['status' => 'completed']);
+        $match->update(['status' => 'completed', 'is_paused' => false]);
         MatchUpdated::dispatch($match->fresh());
 
+        $fresh = $match->fresh();
+
         return [
-            'match' => $match->fresh(),
-            'result' => $match->team_score > $match->opponent_score ? 'win' : 'loss',
+            'match' => $fresh,
+            'result' => $fresh->team_score > $fresh->opponent_score ? 'win' : ($fresh->team_score < $fresh->opponent_score ? 'loss' : 'draw'),
         ];
     }
 }

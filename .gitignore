@@ -1,4 +1,4 @@
-*.log
+﻿*.log
 .DS_Store
 .env
 .env.backup
@@ -22,3 +22,8 @@
 Homestead.json
 Homestead.yaml
 Thumbs.db
+/database/*.sqlite
+/database/*.sqlite-*
+
+# Local ad-hoc scripts (not part of automated test suite)
+/test_comprehensive.php

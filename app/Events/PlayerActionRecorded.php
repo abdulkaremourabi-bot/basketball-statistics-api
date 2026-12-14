@@ -25,12 +25,14 @@ class PlayerActionRecorded implements ShouldBroadcast
 
     public function broadcastWith(): array
     {
+        $this->action->loadMissing('player');
+
         return [
             'action' => [
                 'id' => $this->action->id,
                 'type' => $this->action->action_type,
                 'player_id' => $this->action->player_id,
-                'player_name' => $this->action->player?->name,
+                'player_name' => $this->action->player?->full_name,
                 'period_id' => $this->action->period_id,
                 'related_player_id' => $this->action->related_player_id,
                 'is_undo' => $this->action->is_undo,

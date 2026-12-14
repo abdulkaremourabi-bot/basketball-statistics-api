@@ -31,7 +31,7 @@ class MatchUpdated implements ShouldBroadcast
                 'status' => $this->match->status,
                 'team_score' => $this->match->team_score,
                 'opponent_score' => $this->match->opponent_score,
-                'current_period' => $this->match->currentPeriod?->period_number,
+                'current_period' => $this->match->current_period,
                 'is_paused' => $this->match->is_paused,
             ],
         ];
